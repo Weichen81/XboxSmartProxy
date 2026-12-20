@@ -456,7 +456,11 @@ private:
             }
             att.close();
             tracker_.invalidate_chunk(req.path, req.range_start);
-            start_tier = Tier::Tier1_LocalSameIsp;
+            // Advance to next tier instead of retrying lower tiers that already missed
+            int next_t = static_cast<int>(cached_node.tier) + 1;
+            start_tier = (next_t <= static_cast<int>(Tier::Tier4_GlobalFallback))
+                             ? static_cast<Tier>(next_t)
+                             : Tier::Tier4_GlobalFallback;
         }
 
         bool tried_domestic = false;
@@ -551,6 +555,10 @@ private:
 
             UpstreamAttempt up = select_upstream(req);
             if (up.sock == INVALID_SOCKET) {
+                if (cfg_.verbose) {
+                    log_info("[502] " + req.method + " " + req.host + " " +
+                             (req.range_header.empty() ? "-" : req.range_header) + " -> no healthy upstream");
+                }
                 const char* err = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 send_all(client_sock, err, std::strlen(err));
                 return;
@@ -564,6 +572,8 @@ private:
                    << " (" << up.node.location << ") "
                    << (up.is_cache_hit ? "HIT" : "PASS")
                    << " @ " << (req.range_start / 1048576) << "MB"
+                   << " len=" << (up.content_length / 1024) << "KB"
+                   << " range=" << (req.range_header.empty() ? "-" : req.range_header)
                    << " HTTP " << up.status_code;
                 log_info(sv.str());
             }
@@ -607,7 +617,17 @@ private:
                     if (remaining > 0 && remaining < want) want = static_cast<int>(remaining);
                     int n = recv(up.sock, io_buf.data(), want, 0);
                     if (n <= 0) {
-                        if (remaining > 0) truncated = true;
+                        if (remaining > 0) {
+                            truncated = true;
+                            if (cfg_.verbose) {
+                                int wsa = (n < 0) ? WSAGetLastError() : 0;
+                                std::ostringstream tr;
+                                tr << "[Truncated] " << tier_name(up.node.tier) << " " << up.node.ip
+                                   << " @ " << (req.range_start / 1048576) << "MB rem=" << (remaining / 1024)
+                                   << "KB/" << (up.content_length / 1024) << "KB err=" << wsa;
+                                log_info(tr.str());
+                            }
+                        }
                         break;
                     }
                     if (!send_all(client_sock, io_buf.data(), static_cast<size_t>(n))) {

@@ -8,5 +8,7 @@
 # Local runtime config & generated files
 config.ini
 domains.txt
+*.log
+*.log.old
 Resource/
 IP/

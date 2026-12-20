@@ -74,6 +74,7 @@ static void print_usage(const char* argv0) {
 
 int main(int argc, char* argv[]) {
     SetConsoleCtrlHandler(console_handler, TRUE);
+    xsp::Logger::instance().enable_file_logging(xsp::AppConfigManager::exe_dir() + "\\XboxSmartProxy.log");
 
     std::string cfg_path = xsp::AppConfigManager::default_config_path();
     xsp::ProxyConfig cfg;
