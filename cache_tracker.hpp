@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -80,24 +81,55 @@ public:
         if (it != files_.end()) it->second.bg_probe_running = false;
     }
 
-    // Single-flight guard: only 1 connection per file probes domestic at a time (prevents 25x thundering herd!)
-    bool try_acquire_fg_probe(const std::string& path, Node* fallback_global_out) {
-        std::lock_guard<std::mutex> lk(mu_);
+    enum class FgProbeAction {
+        ProbeDomestic,   // This connection owns the single-flight domestic probe
+        UseCached,       // Another connection just finished probing and populated cached_node_out
+        UseGlobal,       // Domestic already missed at/below this offset -> use T4 Global
+        UseGlobalNoCache // Probe still running after wait timeout -> use T4 once without overwriting cache
+    };
+
+    // Single-flight coordinator: 1 connection probes domestic while concurrent siblings briefly wait
+    // and share the winning T1/T2/T3/T4 node — zero thundering herd, zero premature T4 cache poisoning!
+    FgProbeAction acquire_or_wait_fg_probe(const std::string& path, int64_t offset, Node* cached_node_out) {
+        std::unique_lock<std::mutex> lk(mu_);
         auto& st = files_[path];
-        if (st.fg_domestic_probing) {
-            if (fallback_global_out && !st.last_global_node.ip.empty()) {
-                *fallback_global_out = st.last_global_node;
+        int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
+
+        auto check_ready = [&]() -> FgProbeAction {
+            auto cit = st.chunk_best_node.find(chunk);
+            if (cit != st.chunk_best_node.end()) {
+                if (cached_node_out) *cached_node_out = cit->second;
+                return FgProbeAction::UseCached;
             }
-            return false;
+            if (st.domestic_miss_floor >= 0 && offset >= st.domestic_miss_floor) {
+                return FgProbeAction::UseGlobal;
+            }
+            return FgProbeAction::ProbeDomestic;
+        };
+
+        if (st.fg_domestic_probing) {
+            cv_.wait_for(lk, std::chrono::milliseconds(2000), [&]() {
+                return !st.fg_domestic_probing;
+            });
+            auto act = check_ready();
+            if (act != FgProbeAction::ProbeDomestic) return act;
+            if (st.fg_domestic_probing) return FgProbeAction::UseGlobalNoCache;
+        } else {
+            auto act = check_ready();
+            if (act != FgProbeAction::ProbeDomestic) return act;
         }
+
         st.fg_domestic_probing = true;
-        return true;
+        return FgProbeAction::ProbeDomestic;
     }
 
     void release_fg_probe(const std::string& path) {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto it = files_.find(path);
-        if (it != files_.end()) it->second.fg_domestic_probing = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = files_.find(path);
+            if (it != files_.end()) it->second.fg_domestic_probing = false;
+        }
+        cv_.notify_all();
     }
 
     // Called when silent background probe confirms domestic tier is fast again
@@ -148,6 +180,7 @@ public:
 
 private:
     std::mutex mu_;
+    std::condition_variable cv_;
     std::unordered_map<std::string, FileState> files_;
 };
 

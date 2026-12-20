@@ -461,16 +461,31 @@ private:
 
         bool tried_domestic = false;
         int start_idx = static_cast<int>(start_tier);
+        bool allow_record_global = true;
 
-        // Single-flight protection: if another connection is ALREADY probing domestic for this file,
-        // skip straight to Tier 4 Global instead of launching a 25-connection thundering herd!
+        // Single-flight coordinator: 1 connection probes domestic while concurrent siblings wait
+        // (~20ms on HIT) and share the winning node — no thundering herd and no T4 cache poisoning!
         bool acquired_fg_probe = false;
         if (start_tier != Tier::Tier4_GlobalFallback) {
-            Node fb_global;
-            if (tracker_.try_acquire_fg_probe(req.path, &fb_global)) {
-                acquired_fg_probe = true;
-            } else {
+            Node shared_node;
+            auto action = tracker_.acquire_or_wait_fg_probe(req.path, req.range_start, &shared_node);
+            if (action == CacheTracker::FgProbeAction::UseCached) {
+                bool is_global = (shared_node.tier == Tier::Tier4_GlobalFallback);
+                auto att = try_node(shared_node, req, !is_global);
+                if (att.sock != INVALID_SOCKET &&
+                    (is_global || req.method == "HEAD" || att.initial_mbs >= cfg_.min_first_chunk_mbs)) {
+                    return att;
+                }
+                att.close();
                 start_idx = static_cast<int>(Tier::Tier4_GlobalFallback);
+                allow_record_global = false;
+            } else if (action == CacheTracker::FgProbeAction::UseGlobal) {
+                start_idx = static_cast<int>(Tier::Tier4_GlobalFallback);
+            } else if (action == CacheTracker::FgProbeAction::UseGlobalNoCache) {
+                start_idx = static_cast<int>(Tier::Tier4_GlobalFallback);
+                allow_record_global = false;
+            } else {
+                acquired_fg_probe = true;
             }
         }
         struct FgGuard {
@@ -488,11 +503,15 @@ private:
             if (t != Tier::Tier4_GlobalFallback) tried_domestic = true;
 
             if (t == Tier::Tier4_GlobalFallback) {
-                for (const auto& candidate : nodes) {
+                // Rotate across top healthy T4 nodes so retries never get stuck on one flaky POP
+                size_t pool_n = std::min<size_t>(nodes.size(), 4);
+                size_t offset = rr_counter_.fetch_add(1, std::memory_order_relaxed) % pool_n;
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    const auto& candidate = (i < pool_n) ? nodes[(offset + i) % pool_n] : nodes[i];
                     auto att = try_node(candidate, req, false);
                     if (att.sock != INVALID_SOCKET) {
                         if (tried_domestic) tracker_.record_domestic_all_miss(req.path, req.range_start);
-                        tracker_.record_hit(req.path, req.range_start, candidate);
+                        if (allow_record_global) tracker_.record_hit(req.path, req.range_start, candidate);
                         if (ti > start_idx) stats_.failovers.fetch_add(1, std::memory_order_relaxed);
                         return att;
                     }
@@ -628,7 +647,12 @@ private:
             }
 
             up.close();
-            if (!keep_alive || truncated) return;
+            if (truncated) {
+                // Evict failed/truncated node (including T4-Global) so client retry rotates to a fresh POP
+                tracker_.invalidate_chunk(req.path, req.range_start);
+                return;
+            }
+            if (!keep_alive) return;
         }
     }
 };

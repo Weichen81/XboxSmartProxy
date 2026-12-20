@@ -187,7 +187,7 @@ public:
                 e.remote_ip = info.first;
                 e.remote_port = 80;
                 e.conn_count = 0;
-                e.source = "DNS 放行记录";
+                e.source = TRS("DNS 放行记录", "DNS Pass-through");
                 out.push_back(std::move(e));
             }
         }
