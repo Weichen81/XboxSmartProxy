@@ -1,0 +1,12 @@
+# Build artifacts
+*.exe
+*.res
+*.o
+*.obj
+*.pdb
+
+# Local runtime config & generated files
+config.ini
+domains.txt
+Resource/
+IP/
