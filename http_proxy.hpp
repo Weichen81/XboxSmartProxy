@@ -462,6 +462,24 @@ private:
         bool tried_domestic = false;
         int start_idx = static_cast<int>(start_tier);
 
+        // Single-flight protection: if another connection is ALREADY probing domestic for this file,
+        // skip straight to Tier 4 Global instead of launching a 25-connection thundering herd!
+        bool acquired_fg_probe = false;
+        if (start_tier != Tier::Tier4_GlobalFallback) {
+            Node fb_global;
+            if (tracker_.try_acquire_fg_probe(req.path, &fb_global)) {
+                acquired_fg_probe = true;
+            } else {
+                start_idx = static_cast<int>(Tier::Tier4_GlobalFallback);
+            }
+        }
+        struct FgGuard {
+            CacheTracker& tr;
+            const std::string& p;
+            bool active;
+            ~FgGuard() { if (active) tr.release_fg_probe(p); }
+        } fg_guard{tracker_, req.path, acquired_fg_probe};
+
         for (int ti = start_idx; ti <= static_cast<int>(Tier::Tier4_GlobalFallback); ++ti) {
             Tier t = static_cast<Tier>(ti);
             auto nodes = pool_.copy_cn_tier(t);
@@ -482,47 +500,22 @@ private:
                 continue;
             }
 
-            // Domestic tier: race up to N candidates in parallel so each tier takes <= ~1.5s total
-            size_t batch = (t == Tier::Tier1_LocalSameIsp) ? std::min<size_t>(nodes.size(), 2)
-                         : (t == Tier::Tier2_NationalSameIsp) ? std::min<size_t>(nodes.size(), 3)
-                         : std::min<size_t>(nodes.size(), 2);
-
-            std::vector<UpstreamAttempt> results(batch);
-            std::vector<std::thread> workers;
-            workers.reserve(batch);
-            uint32_t base_rr = rr_counter_.fetch_add(1, std::memory_order_relaxed);
-            for (size_t i = 0; i < batch; ++i) {
-                size_t idx = (t == Tier::Tier2_NationalSameIsp) ? i : ((base_rr + i) % nodes.size());
-                const Node& cand = nodes[idx];
-                workers.emplace_back([&, i, cand]() {
-                    results[i] = try_node(cand, req, true);
-                });
-            }
-            for (auto& w : workers) w.join();
-
-            // Pick the fastest passing candidate in this tier; close the rest
-            int best = -1;
-            for (size_t i = 0; i < batch; ++i) {
-                auto& a = results[i];
-                bool pass = (a.sock != INVALID_SOCKET) &&
-                            (req.method == "HEAD" || a.initial_mbs >= cfg_.min_first_chunk_mbs);
-                if (pass && (best < 0 || a.initial_mbs > results[best].initial_mbs)) {
-                    best = static_cast<int>(i);
-                }
-            }
-            for (size_t i = 0; i < batch; ++i) {
-                if (static_cast<int>(i) != best) results[i].close();
-            }
-            if (best >= 0) {
-                auto winner = std::move(results[best]);
-                tracker_.record_hit(req.path, req.range_start, winner.node);
+            // Domestic tier: probe ONLY the top #1 speed-tested node per tier (no multi-thread socket storm!)
+            const Node& cand = nodes[0];
+            auto att = try_node(cand, req, true);
+            bool pass = (att.sock != INVALID_SOCKET) &&
+                        (req.method == "HEAD" || att.initial_mbs >= cfg_.min_first_chunk_mbs);
+            if (pass) {
+                tracker_.record_hit(req.path, req.range_start, cand);
                 if (ti > start_idx) stats_.failovers.fetch_add(1, std::memory_order_relaxed);
-                return winner;
+                return att;
             }
+            att.close();
             if (cfg_.verbose) {
                 std::ostringstream fo;
-                fo << "[Failover] " << tier_name(t) << " 并发探测 " << batch
-                   << " 节点全 MISS/限速 @ " << (req.range_start / 1048576) << "MB -> 切换下一层";
+                fo << "[Failover] " << tier_name(t) << " " << cand.ip
+                   << TRS(" MISS/限速 @ ", " MISS/slow @ ") << (req.range_start / 1048576)
+                   << TRS("MB -> 切换下一层", "MB -> next tier");
                 log_info(fo.str());
             }
         }

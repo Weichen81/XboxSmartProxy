@@ -27,6 +27,8 @@ public:
         // Last offset where we ran a domestic probe
         int64_t last_reprobe_offset = -1;
         bool bg_probe_running = false;
+        bool fg_domestic_probing = false; // Single-flight guard: at most 1 foreground conn probes domestic at once
+        Node last_global_node;
     };
 
     // Decide which tier to start trying for (path, offset) — never stalls live connections for reprobe!
@@ -78,6 +80,26 @@ public:
         if (it != files_.end()) it->second.bg_probe_running = false;
     }
 
+    // Single-flight guard: only 1 connection per file probes domestic at a time (prevents 25x thundering herd!)
+    bool try_acquire_fg_probe(const std::string& path, Node* fallback_global_out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& st = files_[path];
+        if (st.fg_domestic_probing) {
+            if (fallback_global_out && !st.last_global_node.ip.empty()) {
+                *fallback_global_out = st.last_global_node;
+            }
+            return false;
+        }
+        st.fg_domestic_probing = true;
+        return true;
+    }
+
+    void release_fg_probe(const std::string& path) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = files_.find(path);
+        if (it != files_.end()) it->second.fg_domestic_probing = false;
+    }
+
     // Called when silent background probe confirms domestic tier is fast again
     void record_domestic_recovered(const std::string& path, int64_t offset, const Node& node) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -86,6 +108,7 @@ public:
         st.bg_probe_running = false;
         int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
         st.chunk_best_node[chunk] = node;
+        st.chunk_best_node[chunk + 1] = node;
     }
 
     void record_hit(const std::string& path, int64_t offset, const Node& node) {
@@ -93,8 +116,9 @@ public:
         auto& st = files_[path];
         int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
         st.chunk_best_node[chunk] = node;
-        // If a domestic tier actually hit beyond domestic_miss_floor, push floor higher
-        if (node.tier != Tier::Tier4_GlobalFallback && st.domestic_miss_floor >= 0 && offset >= st.domestic_miss_floor) {
+        if (node.tier == Tier::Tier4_GlobalFallback) {
+            st.last_global_node = node;
+        } else if (st.domestic_miss_floor >= 0 && offset >= st.domestic_miss_floor) {
             st.domestic_miss_floor = -1;
         }
     }
