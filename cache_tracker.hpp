@@ -1,0 +1,163 @@
+#pragma once
+
+#include "node_pool.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace xsp {
+
+// Tracks per-file domestic cache miss watermark & best-known node per region chunk
+class CacheTracker {
+public:
+    static constexpr int64_t kChunkSize = 256LL * 1024 * 1024; // 256 MB region bucket
+    static constexpr int64_t kReprobeIntervalBytes = 4LL * 1024 * 1024 * 1024; // Silent bg reprobe every 4GB
+    static constexpr auto kReprobeIntervalTime = std::chrono::minutes(2);       // or every 2 minutes
+
+    struct FileState {
+        // Offset at or above which domestic tiers (T1-T3) all missed
+        int64_t domestic_miss_floor = -1;
+        std::chrono::steady_clock::time_point last_domestic_probe{};
+        // Best working node for a given 256MB chunk
+        std::unordered_map<int64_t, Node> chunk_best_node;
+        // Last offset where we ran a domestic probe
+        int64_t last_reprobe_offset = -1;
+        bool bg_probe_running = false;
+    };
+
+    // Decide which tier to start trying for (path, offset) — never stalls live connections for reprobe!
+    Tier recommended_start_tier(const std::string& path, int64_t offset, Node* cached_node_out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = files_.find(path);
+        if (it == files_.end()) return Tier::Tier1_LocalSameIsp;
+
+        auto& st = it->second;
+        int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
+
+        auto cit = st.chunk_best_node.find(chunk);
+        if (cit != st.chunk_best_node.end()) {
+            if (cached_node_out) *cached_node_out = cit->second;
+            return cit->second.tier;
+        }
+
+        // If domestic tiers already missed at/below this offset, keep live downloads fast on Tier 4
+        if (st.domestic_miss_floor >= 0 && offset >= st.domestic_miss_floor) {
+            return Tier::Tier4_GlobalFallback;
+        }
+
+        return Tier::Tier1_LocalSameIsp;
+    }
+
+    // Returns true at most once per 2 min or 4 GB (with at most 1 background probe in flight per file)
+    bool try_begin_bg_reprobe(const std::string& path, int64_t offset) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = files_.find(path);
+        if (it == files_.end()) return false;
+        auto& st = it->second;
+        if (st.bg_probe_running) return false;
+        if (st.domestic_miss_floor < 0 || offset < st.domestic_miss_floor) return false;
+
+        auto now = std::chrono::steady_clock::now();
+        bool due_time = (now - st.last_domestic_probe) >= kReprobeIntervalTime;
+        bool due_bytes = (st.last_reprobe_offset >= 0 && (offset - st.last_reprobe_offset) >= kReprobeIntervalBytes);
+        if (!due_time && !due_bytes) return false;
+
+        st.bg_probe_running = true;
+        st.last_domestic_probe = now;
+        st.last_reprobe_offset = offset;
+        return true;
+    }
+
+    void end_bg_reprobe(const std::string& path) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = files_.find(path);
+        if (it != files_.end()) it->second.bg_probe_running = false;
+    }
+
+    // Called when silent background probe confirms domestic tier is fast again
+    void record_domestic_recovered(const std::string& path, int64_t offset, const Node& node) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& st = files_[path];
+        st.domestic_miss_floor = -1;
+        st.bg_probe_running = false;
+        int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
+        st.chunk_best_node[chunk] = node;
+    }
+
+    void record_hit(const std::string& path, int64_t offset, const Node& node) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& st = files_[path];
+        int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
+        st.chunk_best_node[chunk] = node;
+        // If a domestic tier actually hit beyond domestic_miss_floor, push floor higher
+        if (node.tier != Tier::Tier4_GlobalFallback && st.domestic_miss_floor >= 0 && offset >= st.domestic_miss_floor) {
+            st.domestic_miss_floor = -1;
+        }
+    }
+
+    void record_domestic_all_miss(const std::string& path, int64_t offset) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& st = files_[path];
+        if (offset >= 0 && (st.domestic_miss_floor < 0 || offset < st.domestic_miss_floor)) {
+            st.domestic_miss_floor = offset;
+        }
+        st.last_domestic_probe = std::chrono::steady_clock::now();
+        st.last_reprobe_offset = offset;
+    }
+
+    void invalidate_chunk(const std::string& path, int64_t offset) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = files_.find(path);
+        if (it == files_.end()) return;
+        int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
+        it->second.chunk_best_node.erase(chunk);
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        files_.clear();
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_map<std::string, FileState> files_;
+};
+
+struct ProxyStats {
+    std::atomic<uint64_t> bytes_forwarded{0};
+    std::atomic<uint64_t> active_conns{0};
+    std::atomic<uint64_t> total_requests{0};
+    std::atomic<uint64_t> tier1_hits{0};
+    std::atomic<uint64_t> tier2_hits{0};
+    std::atomic<uint64_t> tier3_hits{0};
+    std::atomic<uint64_t> tier4_hits{0};
+    std::atomic<uint64_t> failovers{0};
+
+    std::mutex node_mu;
+    std::string last_node_desc = "等待连接...";
+
+    void set_last_node(const std::string& desc) {
+        std::lock_guard<std::mutex> lk(node_mu);
+        last_node_desc = desc;
+    }
+
+    std::string get_last_node() {
+        std::lock_guard<std::mutex> lk(node_mu);
+        return last_node_desc;
+    }
+
+    void record_tier(Tier t) {
+        switch (t) {
+            case Tier::Tier1_LocalSameIsp: tier1_hits.fetch_add(1, std::memory_order_relaxed); break;
+            case Tier::Tier2_NationalSameIsp: tier2_hits.fetch_add(1, std::memory_order_relaxed); break;
+            case Tier::Tier3_DomesticCrossIsp: tier3_hits.fetch_add(1, std::memory_order_relaxed); break;
+            case Tier::Tier4_GlobalFallback: tier4_hits.fetch_add(1, std::memory_order_relaxed); break;
+        }
+    }
+};
+
+} // namespace xsp
