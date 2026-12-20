@@ -152,7 +152,7 @@ public:
 
         hwnd_ = CreateWindowExW(
             0, wc.lpszClassName,
-            TRW(L"XboxSmartProxy v3.1 — 智能分层 CDN 加速引擎", L"XboxSmartProxy v3.1 — Smart Tiered CDN Accelerator"),
+            TRW(L"XboxSmartProxy v0.1 — 智能分层 CDN 加速引擎", L"XboxSmartProxy v0.1 — Smart Tiered CDN Accelerator"),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
             nullptr, nullptr, hinst, this);
@@ -1220,8 +1220,8 @@ private:
     }
 
     void apply_language_to_ui() {
-        SetWindowTextW(hwnd_, TRW(L"XboxSmartProxy v3.1 — 智能分层 CDN 加速引擎",
-                                  L"XboxSmartProxy v3.1 — Smart Tiered CDN Accelerator"));
+        SetWindowTextW(hwnd_, TRW(L"XboxSmartProxy v0.1 — 智能分层 CDN 加速引擎",
+                                  L"XboxSmartProxy v0.1 — Smart Tiered CDN Accelerator"));
         SetWindowTextW(btn_apply_, TRW(L"应用地区", L"Apply Region"));
         SetWindowTextW(btn_speedtest_, TRW(L"一键测速优选", L"Speed Test"));
         SetWindowTextW(btn_update_, TRW(L"更新 IP 库", L"Update IPs"));
