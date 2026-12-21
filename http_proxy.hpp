@@ -500,6 +500,7 @@ private:
             ~FgGuard() { if (active) tr.release_fg_probe(p); }
         } fg_guard{tracker_, req.path, acquired_fg_probe};
 
+        int last_status = 0;
         for (int ti = start_idx; ti <= static_cast<int>(Tier::Tier4_GlobalFallback); ++ti) {
             Tier t = static_cast<Tier>(ti);
             auto nodes = pool_.copy_cn_tier(t);
@@ -508,12 +509,13 @@ private:
             if (t != Tier::Tier4_GlobalFallback) tried_domestic = true;
 
             if (t == Tier::Tier4_GlobalFallback) {
-                // Rotate across top healthy T4 nodes so retries never get stuck on one flaky POP
+                // Rotate across top 4 fastest T4 nodes (avoid 20s hang trying all 16 dead/slow POPs)
                 size_t pool_n = std::min<size_t>(nodes.size(), 4);
                 size_t offset = rr_counter_.fetch_add(1, std::memory_order_relaxed) % pool_n;
-                for (size_t i = 0; i < nodes.size(); ++i) {
-                    const auto& candidate = (i < pool_n) ? nodes[(offset + i) % pool_n] : nodes[i];
+                for (size_t i = 0; i < pool_n; ++i) {
+                    const auto& candidate = nodes[(offset + i) % pool_n];
                     auto att = try_node(candidate, req, false);
+                    if (att.status_code != 0) last_status = att.status_code;
                     if (att.sock != INVALID_SOCKET) {
                         if (tried_domestic) tracker_.record_domestic_all_miss(req.path, req.range_start);
                         if (allow_record_global) tracker_.record_hit(req.path, req.range_start, candidate);
@@ -527,6 +529,7 @@ private:
             // Domestic tier: probe ONLY the top #1 speed-tested node per tier (no multi-thread socket storm!)
             const Node& cand = nodes[0];
             auto att = try_node(cand, req, true);
+            if (att.status_code != 0) last_status = att.status_code;
             bool pass = (att.sock != INVALID_SOCKET) &&
                         (req.method == "HEAD" || att.initial_mbs >= cfg_.min_first_chunk_mbs);
             if (pass) {
@@ -544,7 +547,27 @@ private:
             }
         }
 
-        return {};
+        // Last-resort emergency fallback: if T4-Global failed/timed out, try domestic T1/T2/T3 without speed threshold
+        const Tier rescue_tiers[3] = {
+            Tier::Tier1_LocalSameIsp,
+            Tier::Tier2_NationalSameIsp,
+            Tier::Tier3_DomesticCrossIsp
+        };
+        for (Tier rt : rescue_tiers) {
+            auto nodes = pool_.copy_cn_tier(rt);
+            for (size_t i = 0; i < std::min<size_t>(nodes.size(), 2); ++i) {
+                auto att = try_node(nodes[i], req, /*check_first_chunk=*/false, /*hdr_timeout_override_ms=*/5000);
+                if (att.status_code != 0) last_status = att.status_code;
+                if (att.sock != INVALID_SOCKET) {
+                    stats_.failovers.fetch_add(1, std::memory_order_relaxed);
+                    return att;
+                }
+            }
+        }
+
+        UpstreamAttempt failed;
+        failed.status_code = last_status;
+        return failed;
     }
 
     // Transparently resume a mid-stream truncated HTTP response (e.g. overseas HTTP:80 DPI RST err=10054)
@@ -655,7 +678,8 @@ private:
             if (up.sock == INVALID_SOCKET) {
                 if (cfg_.verbose) {
                     log_info("[502] " + req.method + " " + req.host + " " +
-                             (req.range_header.empty() ? "-" : req.range_header) + " -> no healthy upstream");
+                             (req.range_header.empty() ? "-" : req.range_header) +
+                             " -> no healthy upstream (last_http=" + std::to_string(up.status_code) + ")");
                 }
                 const char* err = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 send_all(client_sock, err, std::strlen(err));
