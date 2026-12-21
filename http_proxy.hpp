@@ -252,7 +252,8 @@ private:
         return true;
     }
 
-    UpstreamAttempt try_node(const Node& node, const HttpRequest& req, bool check_first_chunk) {
+    UpstreamAttempt try_node(const Node& node, const HttpRequest& req, bool check_first_chunk,
+                             int hdr_timeout_override_ms = 0) {
         UpstreamAttempt res;
         res.node = node;
 
@@ -260,7 +261,7 @@ private:
         SOCKET s = connect_with_timeout(node.ip, 80, cfg_.connect_timeout_ms);
         if (s == INVALID_SOCKET) return res;
 
-        DWORD hdr_to = static_cast<DWORD>(cfg_.header_timeout_ms);
+        DWORD hdr_to = static_cast<DWORD>(hdr_timeout_override_ms > 0 ? hdr_timeout_override_ms : cfg_.header_timeout_ms);
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&hdr_to), sizeof(hdr_to));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&hdr_to), sizeof(hdr_to));
 
@@ -546,6 +547,103 @@ private:
         return {};
     }
 
+    // Transparently resume a mid-stream truncated HTTP response (e.g. overseas HTTP:80 DPI RST err=10054)
+    // by fetching the remaining bytes via domestic CN nodes (no border crossing) and splicing onto client_sock.
+    bool rescue_truncated_stream(SOCKET client_sock, const HttpRequest& req, const Node& failed_node,
+                                 int64_t total_len, int64_t& remaining, bool& client_broken) {
+        if (req.method != "GET" || total_len <= 0 || remaining <= 0) return false;
+        std::string host_l = to_lower(req.host);
+        if (host_l.find("delivery.mp.microsoft.com") != std::string::npos) return false;
+
+        int64_t sent_bytes = total_len - remaining;
+        int64_t resume_start = req.range_start + sent_bytes;
+        int64_t resume_end = req.range_start + total_len - 1;
+
+        HttpRequest cont_req;
+        cont_req.method = "GET";
+        cont_req.path = req.path;
+        cont_req.version = "HTTP/1.1";
+        cont_req.host = req.host;
+        cont_req.range_start = resume_start;
+        cont_req.range_header = "bytes=" + std::to_string(resume_start) + "-" + std::to_string(resume_end);
+        for (const auto& [k, v] : req.headers) {
+            if (to_lower(k) == "range") continue;
+            cont_req.headers.emplace_back(k, v);
+        }
+        cont_req.headers.emplace_back("Range", cont_req.range_header);
+
+        // Prioritize domestic CN nodes (T1 -> T2 -> T3) to bypass international HTTP:80 DPI RST completely
+        std::vector<Node> candidates;
+        auto push_top = [&](Tier t, size_t max_n) {
+            auto list = pool_.copy_cn_tier(t);
+            size_t added = 0;
+            for (const auto& n : list) {
+                if (n.ip == failed_node.ip) continue;
+                candidates.push_back(n);
+                if (++added >= max_n) break;
+            }
+        };
+        push_top(Tier::Tier1_LocalSameIsp, 2);
+        push_top(Tier::Tier2_NationalSameIsp, 1);
+        push_top(Tier::Tier3_DomesticCrossIsp, 1);
+        push_top(Tier::Tier4_GlobalFallback, 2);
+
+        std::vector<char> io_buf(131072);
+        for (const auto& cand : candidates) {
+            if (!running_) return false;
+            auto att = try_node(cand, cont_req, /*check_first_chunk=*/false, /*hdr_timeout_override_ms=*/8000);
+            if (att.sock == INVALID_SOCKET) continue;
+            if (att.status_code != 206 || att.content_length != remaining) {
+                att.close();
+                continue;
+            }
+
+            int64_t expected_rem = remaining;
+            if (!att.initial_body.empty()) {
+                size_t to_send = std::min<size_t>(att.initial_body.size(), static_cast<size_t>(remaining));
+                if (!send_all(client_sock, att.initial_body.data(), to_send)) {
+                    att.close();
+                    client_broken = true;
+                    return false;
+                }
+                stats_.bytes_forwarded.fetch_add(to_send, std::memory_order_relaxed);
+                remaining -= static_cast<int64_t>(to_send);
+            }
+
+            while (running_ && remaining > 0) {
+                int want = static_cast<int>(std::min<int64_t>(static_cast<int64_t>(io_buf.size()), remaining));
+                int n = recv(att.sock, io_buf.data(), want, 0);
+                if (n <= 0) break;
+                if (!send_all(client_sock, io_buf.data(), static_cast<size_t>(n))) {
+                    att.close();
+                    client_broken = true;
+                    return false;
+                }
+                stats_.bytes_forwarded.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+                remaining -= n;
+            }
+            att.close();
+
+            if (remaining == 0) {
+                std::ostringstream msg;
+                msg << TRS("[Rescue] 断流无缝续传成功！已通过 ", "[Rescue] Stream seamlessly rescued via ")
+                    << tier_name(cand.tier) << " " << cand.ip << " (" << cand.location << ") "
+                    << TRS("补齐剩余 ", "for remaining ") << (expected_rem / 1024) << "KB @ "
+                    << (req.range_start / 1048576) << "MB";
+                log_info(msg.str());
+                return true;
+            }
+
+            // If we made partial progress, update resume range for the next candidate
+            sent_bytes = total_len - remaining;
+            resume_start = req.range_start + sent_bytes;
+            cont_req.range_start = resume_start;
+            cont_req.range_header = "bytes=" + std::to_string(resume_start) + "-" + std::to_string(resume_end);
+            cont_req.headers.back().second = cont_req.range_header;
+        }
+        return false;
+    }
+
     void handle_client(SOCKET client_sock) {
         std::string leftover;
         HttpRequest req;
@@ -593,6 +691,7 @@ private:
             }
 
             bool truncated = false;
+            int64_t remaining = -1;
             if (req.method != "HEAD") {
                 if (!up.initial_body.empty()) {
                     if (!send_all(client_sock, up.initial_body.data(), up.initial_body.size())) {
@@ -604,9 +703,9 @@ private:
 
                 // Stream remaining body with 256KB buffer + mid-stream stall detection on domestic tiers
                 std::vector<char> io_buf(262144);
-                int64_t remaining = (up.content_length >= 0)
-                                        ? (up.content_length - static_cast<int64_t>(up.initial_body.size()))
-                                        : -1;
+                remaining = (up.content_length >= 0)
+                                ? (up.content_length - static_cast<int64_t>(up.initial_body.size()))
+                                : -1;
                 bool is_domestic = (up.node.tier != Tier::Tier4_GlobalFallback);
                 auto win_start = std::chrono::steady_clock::now();
                 size_t win_bytes = 0;
@@ -666,7 +765,19 @@ private:
                 }
             }
 
+            Node served_node = up.node;
+            int64_t served_len = up.content_length;
             up.close();
+
+            if (truncated && remaining > 0 && served_len > 0) {
+                bool client_broken = false;
+                if (rescue_truncated_stream(client_sock, req, served_node, served_len, remaining, client_broken)) {
+                    truncated = false;
+                } else if (client_broken) {
+                    return;
+                }
+            }
+
             if (truncated) {
                 // Evict failed/truncated node (including T4-Global) so client retry rotates to a fresh POP
                 tracker_.invalidate_chunk(req.path, req.range_start);
