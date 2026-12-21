@@ -90,12 +90,12 @@ public:
 
     // Single-flight coordinator: 1 connection probes domestic while concurrent siblings briefly wait
     // and share the winning T1/T2/T3/T4 node — zero thundering herd, zero premature T4 cache poisoning!
+    // NOTE: Never hold a reference into files_ across cv_.wait_for() because clear() may erase entries!
     FgProbeAction acquire_or_wait_fg_probe(const std::string& path, int64_t offset, Node* cached_node_out) {
         std::unique_lock<std::mutex> lk(mu_);
-        auto& st = files_[path];
         int64_t chunk = (offset >= 0) ? (offset / kChunkSize) : 0;
 
-        auto check_ready = [&]() -> FgProbeAction {
+        auto check_ready = [&](FileState& st) -> FgProbeAction {
             auto cit = st.chunk_best_node.find(chunk);
             if (cit != st.chunk_best_node.end()) {
                 if (cached_node_out) *cached_node_out = cit->second;
@@ -107,18 +107,23 @@ public:
             return FgProbeAction::ProbeDomestic;
         };
 
-        if (st.fg_domestic_probing) {
+        auto it = files_.find(path);
+        if (it != files_.end() && it->second.fg_domestic_probing) {
             cv_.wait_for(lk, std::chrono::milliseconds(2000), [&]() {
-                return !st.fg_domestic_probing;
+                auto wit = files_.find(path);
+                return wit == files_.end() || !wit->second.fg_domestic_probing;
             });
-            auto act = check_ready();
+            auto& st = files_[path];
+            auto act = check_ready(st);
             if (act != FgProbeAction::ProbeDomestic) return act;
             if (st.fg_domestic_probing) return FgProbeAction::UseGlobalNoCache;
-        } else {
-            auto act = check_ready();
-            if (act != FgProbeAction::ProbeDomestic) return act;
+            st.fg_domestic_probing = true;
+            return FgProbeAction::ProbeDomestic;
         }
 
+        auto& st = files_[path];
+        auto act = check_ready(st);
+        if (act != FgProbeAction::ProbeDomestic) return act;
         st.fg_domestic_probing = true;
         return FgProbeAction::ProbeDomestic;
     }
@@ -174,8 +179,11 @@ public:
     }
 
     void clear() {
-        std::lock_guard<std::mutex> lk(mu_);
-        files_.clear();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            files_.clear();
+        }
+        cv_.notify_all();
     }
 
 private:
