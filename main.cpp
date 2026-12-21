@@ -150,6 +150,28 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Single-instance guard (GUI mode): bring existing window to front instead of double-launching
+    HANDLE h_single_mutex = nullptr;
+    if (!cfg.cli_only) {
+        h_single_mutex = CreateMutexW(nullptr, TRUE, L"Global\\XboxSmartProxy_SingleInstance_v01");
+        if (!h_single_mutex) {
+            h_single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\XboxSmartProxy_SingleInstance_v01");
+        }
+        if (h_single_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND existing = FindWindowW(L"XboxSmartProxyMainWnd", nullptr);
+            if (existing) {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+            CloseHandle(h_single_mutex);
+            return 0;
+        }
+    }
+    struct MutexGuard {
+        HANDLE h;
+        ~MutexGuard() { if (h) CloseHandle(h); }
+    } single_guard{h_single_mutex};
+
     // Auto-detect LAN IP if set to "auto"
     std::string lan_ip = xsp::AppConfigManager::detect_lan_ip();
     if (cfg.listen_ip == "auto" || cfg.listen_ip.empty()) cfg.listen_ip = lan_ip;
@@ -189,21 +211,24 @@ int main(int argc, char* argv[]) {
     xsp::SystemDnsManager sys_dns;
     std::unique_ptr<xsp::LocalDnsServer> dns_server;
     if (cfg.enable_dns) {
+        // Read original NIC DNS first (read-only), bind UDP port 53, and ONLY take over NIC DNS on success
         if (cfg.dns_port == 53 && xsp::AppConfigManager::is_admin()) {
-            sys_dns.detect_and_takeover(cfg.listen_ip, cfg.upstream_dns);
-            if (cfg.auto_restart_gaming_services) {
-                std::thread([]() { xsp::AppConfigManager::restart_gaming_services(); }).detach();
-            }
+            sys_dns.detect_original_dns(cfg.listen_ip, cfg.upstream_dns);
         }
         dns_server = std::make_unique<xsp::LocalDnsServer>(
             cfg.listen_ip, cfg.dns_port, cfg.proxy_ip, cfg.upstream_dns, router, &bypass_tracker);
         if (!dns_server->start_async()) {
             xsp::log_info(std::string(xsp::TRS("[DNS] 启动失败（端口 ", "[DNS] Failed to start (port ")) +
                           std::to_string(cfg.dns_port) +
-                          xsp::TRS(" 可能被 XboxDownload 占用或需要管理员权限）", " may be in use or require Administrator)"));
-            sys_dns.restore();
+                          xsp::TRS(" 可能被其他程序占用或需要管理员权限）", " may be in use or require Administrator)"));
         } else {
             g_dns = dns_server.get();
+            if (cfg.dns_port == 53 && xsp::AppConfigManager::is_admin()) {
+                sys_dns.apply_takeover(cfg.listen_ip);
+                if (cfg.auto_restart_gaming_services) {
+                    std::thread([]() { xsp::AppConfigManager::restart_gaming_services(); }).detach();
+                }
+            }
             xsp::log_info(std::string(xsp::TRS("[DNS] 内置 UDP DNS 已启动: ", "[DNS] Built-in UDP DNS started: ")) +
                           cfg.listen_ip + ":" + std::to_string(cfg.dns_port) +
                           xsp::TRS(" -> 劫持域名指向 ", " -> Hijack target ") + cfg.proxy_ip +
@@ -256,8 +281,9 @@ int main(int argc, char* argv[]) {
     // GUI + System Tray mode: run HTTP proxy in background thread, Win32 UI loop on main thread
     std::thread proxy_thread([&]() {
         if (!proxy.start()) {
-            xsp::log_info("[Proxy] 启动失败！端口 " + std::to_string(cfg.listen_port) +
-                          " 可能被 XboxDownload 占用或需要以管理员身份运行。");
+            xsp::log_info(std::string(xsp::TRS("[Proxy] 启动失败！端口 ", "[Proxy] Failed to start! Port ")) +
+                          std::to_string(cfg.listen_port) +
+                          xsp::TRS(" 可能被其他程序占用或需要以管理员身份运行。", " may be in use or require Administrator."));
         }
     });
 

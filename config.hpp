@@ -211,12 +211,20 @@ public:
 // Automatically takes over the active NIC's IPv4 DNS on startup and restores it cleanly on exit
 class SystemDnsManager {
 public:
-    bool detect_and_takeover(const std::string& listen_ip, std::string& out_upstream_dns) {
+    // Step 1 (read-only): detect active NIC and original upstream DNS without touching system settings
+    bool detect_original_dns(const std::string& listen_ip, std::string& out_upstream_dns) {
         if (!find_interface_for_ip(listen_ip)) return false;
-
-        // If the interface already points to our proxy IP, don't overwrite saved upstream
         if (!orig_dns_list_.empty() && orig_dns_list_[0] != listen_ip && orig_dns_list_[0] != "127.0.0.1") {
             out_upstream_dns = orig_dns_list_[0];
+        }
+        return true;
+    }
+
+    // Step 2 (write): only call AFTER LocalDnsServer has successfully bound UDP port 53
+    bool apply_takeover(const std::string& listen_ip) {
+        if (iface_name_.empty() && !find_interface_for_ip(listen_ip)) return false;
+
+        if (!orig_dns_list_.empty() && orig_dns_list_[0] != listen_ip && orig_dns_list_[0] != "127.0.0.1") {
             std::string cmd = "netsh interface ipv4 set dnsservers name=\"" + iface_name_ +
                               "\" static " + listen_ip + " primary validate=no";
             if (AppConfigManager::run_hidden_cmd(cmd) == 0) {
@@ -229,7 +237,6 @@ public:
                 return true;
             }
         } else if (orig_dns_list_.empty()) {
-            // DHCP DNS
             was_dhcp_ = true;
             std::string cmd = "netsh interface ipv4 set dnsservers name=\"" + iface_name_ +
                               "\" static " + listen_ip + " primary validate=no";
@@ -243,6 +250,11 @@ public:
             }
         }
         return false;
+    }
+
+    bool detect_and_takeover(const std::string& listen_ip, std::string& out_upstream_dns) {
+        if (!detect_original_dns(listen_ip, out_upstream_dns)) return false;
+        return apply_takeover(listen_ip);
     }
 
     void restore() {
