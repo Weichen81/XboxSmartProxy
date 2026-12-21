@@ -1629,6 +1629,9 @@ private:
                     show_tray_menu();
                 }
                 return 0;
+            case WM_ENDSESSION:
+                if (wp) DestroyWindow(hwnd);
+                return 0;
             case WM_CLOSE:
                 if (!quitting_) {
                     ShowWindow(hwnd, SW_HIDE);

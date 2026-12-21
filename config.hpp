@@ -131,14 +131,16 @@ public:
 
     // Run hidden process and return exit code
     static int run_hidden_cmd(const std::string& cmdline) {
-        STARTUPINFOA si{};
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, nullptr, 0);
+        if (wlen <= 0) return -1;
+        std::vector<wchar_t> mutable_cmd(static_cast<size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, mutable_cmd.data(), wlen);
+        STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi{};
-        std::vector<char> mutable_cmd(cmdline.begin(), cmdline.end());
-        mutable_cmd.push_back('\0');
-        if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+        if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
             return -1;
         }
@@ -211,6 +213,8 @@ public:
 // Automatically takes over the active NIC's IPv4 DNS on startup and restores it cleanly on exit
 class SystemDnsManager {
 public:
+    ~SystemDnsManager() { restore(); }
+
     // Step 1 (read-only): detect active NIC and original upstream DNS without touching system settings
     bool detect_original_dns(const std::string& listen_ip, std::string& out_upstream_dns) {
         if (!find_interface_for_ip(listen_ip)) return false;
@@ -224,30 +228,32 @@ public:
     bool apply_takeover(const std::string& listen_ip) {
         if (iface_name_.empty() && !find_interface_for_ip(listen_ip)) return false;
 
-        if (!orig_dns_list_.empty() && orig_dns_list_[0] != listen_ip && orig_dns_list_[0] != "127.0.0.1") {
-            std::string cmd = "netsh interface ipv4 set dnsservers name=\"" + iface_name_ +
-                              "\" static " + listen_ip + " primary validate=no";
-            if (AppConfigManager::run_hidden_cmd(cmd) == 0) {
-                AppConfigManager::run_hidden_cmd("ipconfig /flushdns");
-                taken_over_ = true;
-                log_info(std::string(TRS("[SysDNS] 已自动接管网卡 \"", "[SysDNS] Auto-configured NIC \"")) + iface_name_ +
-                         TRS("\" DNS -> ", "\" DNS -> ") + listen_ip +
-                         TRS(" (原 DNS ", " (original DNS ") + orig_dns_list_[0] +
-                         TRS(" 已设为上游，退出时自动还原)", " set as upstream; will restore on exit)"));
-                return true;
-            }
-        } else if (orig_dns_list_.empty()) {
+        // If NIC DNS was already stuck at listen_ip / 127.0.0.1 from a prior crash, still mark taken_over_
+        // and restore to DHCP on exit so the PC is never left stranded without DNS.
+        if (!orig_dns_list_.empty() && (orig_dns_list_[0] == listen_ip || orig_dns_list_[0] == "127.0.0.1")) {
             was_dhcp_ = true;
-            std::string cmd = "netsh interface ipv4 set dnsservers name=\"" + iface_name_ +
-                              "\" static " + listen_ip + " primary validate=no";
-            if (AppConfigManager::run_hidden_cmd(cmd) == 0) {
-                AppConfigManager::run_hidden_cmd("ipconfig /flushdns");
-                taken_over_ = true;
+            taken_over_ = true;
+            log_info(std::string(TRS("[SysDNS] 检测到网卡 \"", "[SysDNS] Detected leftover DNS on NIC \"")) + iface_name_ +
+                     TRS("\" 已指向本机，退出时将自动还原为 DHCP", "\" pointing to local IP; will restore to DHCP on exit"));
+            return true;
+        }
+
+        std::string cmd = "netsh interface ipv4 set dnsservers name=\"" + iface_name_ +
+                          "\" static " + listen_ip + " primary validate=no";
+        if (AppConfigManager::run_hidden_cmd(cmd) == 0) {
+            AppConfigManager::run_hidden_cmd("ipconfig /flushdns");
+            taken_over_ = true;
+            if (was_dhcp_ || orig_dns_list_.empty()) {
                 log_info(std::string(TRS("[SysDNS] 已自动接管网卡 \"", "[SysDNS] Auto-configured NIC \"")) + iface_name_ +
                          TRS("\" DNS -> ", "\" DNS -> ") + listen_ip +
                          TRS(" (退出时自动还原为 DHCP)", " (will restore to DHCP on exit)"));
-                return true;
+            } else {
+                log_info(std::string(TRS("[SysDNS] 已自动接管网卡 \"", "[SysDNS] Auto-configured NIC \"")) + iface_name_ +
+                         TRS("\" DNS -> ", "\" DNS -> ") + listen_ip +
+                         TRS(" (原静态 DNS ", " (original static DNS ") + orig_dns_list_[0] +
+                         TRS(" 已设为上游，退出时自动还原)", " set as upstream; will restore on exit)"));
             }
+            return true;
         }
         return false;
     }
@@ -318,6 +324,7 @@ private:
             if (!ip_match) continue;
 
             iface_name_ = wide_to_utf8_local(a->FriendlyName);
+            was_dhcp_ = is_adapter_dns_dhcp(a->AdapterName);
             orig_dns_list_.clear();
             for (auto* da = a->FirstDnsServerAddress; da; da = da->Next) {
                 if (da->Address.lpSockaddr && da->Address.lpSockaddr->sa_family == AF_INET) {
@@ -331,6 +338,23 @@ private:
             return !iface_name_.empty();
         }
         return false;
+    }
+
+    static bool is_adapter_dns_dhcp(const char* adapter_guid) {
+        if (!adapter_guid || !*adapter_guid) return true;
+        std::string subkey = "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\";
+        subkey += adapter_guid;
+        HKEY hk = nullptr;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, subkey.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+            return true;
+        }
+        char buf[256]{};
+        DWORD sz = sizeof(buf);
+        DWORD type = 0;
+        LONG rc = RegQueryValueExA(hk, "NameServer", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &sz);
+        RegCloseKey(hk);
+        // Empty or missing NameServer means DNS is obtained automatically via DHCP
+        return (rc != ERROR_SUCCESS || buf[0] == '\0');
     }
 };
 

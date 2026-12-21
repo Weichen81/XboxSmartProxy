@@ -273,6 +273,7 @@ int main(int argc, char* argv[]) {
         bool ok = proxy.start();
         g_running = false;
         if (dns_server) dns_server->stop();
+        sys_dns.restore();
         if (monitor.joinable()) monitor.join();
         WSACleanup();
         return ok ? 0 : 1;
@@ -293,9 +294,9 @@ int main(int argc, char* argv[]) {
     g_ui = nullptr;
 
     g_running = false;
+    sys_dns.restore();
     proxy.stop();
     if (dns_server) dns_server->stop();
-    sys_dns.restore();
     if (proxy_thread.joinable()) proxy_thread.join();
 
     WSACleanup();
