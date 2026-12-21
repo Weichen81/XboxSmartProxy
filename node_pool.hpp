@@ -122,6 +122,15 @@ public:
         return tier4_global_;
     }
 
+    // Returns true if at least one T4-Global node is untested or passed speedtest (< 9999 ms)
+    bool has_healthy_tier4() const {
+        std::shared_lock<std::shared_mutex> lk(mu_);
+        for (const auto& n : tier4_global_) {
+            if (!n.tested || n.latency_ms < 9999) return true;
+        }
+        return false;
+    }
+
     std::vector<Node> copy_app_tier(int idx) const {
         std::shared_lock<std::shared_mutex> lk(mu_);
         if (idx == 1) return app_tier1_;

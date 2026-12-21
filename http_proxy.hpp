@@ -448,11 +448,14 @@ private:
         }
 
         // 0. Fast-path: reuse cached winning node for this 256MB chunk
+        bool t4_healthy = pool_.has_healthy_tier4();
         if (has_cached) {
             bool is_global = (cached_node.tier == Tier::Tier4_GlobalFallback);
-            auto att = try_node(cached_node, req, !is_global);
+            // If T4-Global is currently unreachable, don't evict a working domestic node on a minor speed dip
+            bool enforce_speed = (!is_global && t4_healthy);
+            auto att = try_node(cached_node, req, enforce_speed);
             if (att.sock != INVALID_SOCKET &&
-                (is_global || req.method == "HEAD" || att.initial_mbs >= cfg_.min_first_chunk_mbs)) {
+                (!enforce_speed || req.method == "HEAD" || att.initial_mbs >= cfg_.min_first_chunk_mbs)) {
                 return att;
             }
             att.close();
@@ -509,11 +512,18 @@ private:
             if (t != Tier::Tier4_GlobalFallback) tried_domestic = true;
 
             if (t == Tier::Tier4_GlobalFallback) {
-                // Rotate across top 4 fastest T4 nodes (avoid 20s hang trying all 16 dead/slow POPs)
-                size_t pool_n = std::min<size_t>(nodes.size(), 4);
+                // Skip T4 nodes that already failed speedtest (9999 ms) so we never stall 4.8s on dead POPs
+                std::vector<Node> live_t4;
+                live_t4.reserve(nodes.size());
+                for (const auto& n : nodes) {
+                    if (!n.tested || n.latency_ms < 9999) live_t4.push_back(n);
+                }
+                if (live_t4.empty()) continue;
+
+                size_t pool_n = std::min<size_t>(live_t4.size(), 4);
                 size_t offset = rr_counter_.fetch_add(1, std::memory_order_relaxed) % pool_n;
                 for (size_t i = 0; i < pool_n; ++i) {
-                    const auto& candidate = nodes[(offset + i) % pool_n];
+                    const auto& candidate = live_t4[(offset + i) % pool_n];
                     auto att = try_node(candidate, req, false);
                     if (att.status_code != 0) last_status = att.status_code;
                     if (att.sock != INVALID_SOCKET) {
@@ -528,10 +538,10 @@ private:
 
             // Domestic tier: probe ONLY the top #1 speed-tested node per tier (no multi-thread socket storm!)
             const Node& cand = nodes[0];
-            auto att = try_node(cand, req, true);
+            auto att = try_node(cand, req, t4_healthy);
             if (att.status_code != 0) last_status = att.status_code;
             bool pass = (att.sock != INVALID_SOCKET) &&
-                        (req.method == "HEAD" || att.initial_mbs >= cfg_.min_first_chunk_mbs);
+                        (!t4_healthy || req.method == "HEAD" || att.initial_mbs >= cfg_.min_first_chunk_mbs);
             if (pass) {
                 tracker_.record_hit(req.path, req.range_start, cand);
                 if (ti > start_idx) stats_.failovers.fetch_add(1, std::memory_order_relaxed);
@@ -559,6 +569,8 @@ private:
                 auto att = try_node(nodes[i], req, /*check_first_chunk=*/false, /*hdr_timeout_override_ms=*/5000);
                 if (att.status_code != 0) last_status = att.status_code;
                 if (att.sock != INVALID_SOCKET) {
+                    // Cache this working domestic node so subsequent chunks don't re-probe dead T4 nodes
+                    tracker_.record_hit(req.path, req.range_start, nodes[i]);
                     stats_.failovers.fetch_add(1, std::memory_order_relaxed);
                     return att;
                 }
